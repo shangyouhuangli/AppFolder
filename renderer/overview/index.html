@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' appicon: data:;"
+    />
+    <link rel="stylesheet" href="overview.css" />
+    <title>应用概览</title>
+  </head>
+  <body>
+    <div class="stage" id="stage">
+      <div class="wall" id="wall"></div>
+      <div class="tint"></div>
+      <div class="vignette"></div>
+
+      <header class="top">
+        <div class="top-left">
+          <span class="chip">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M3 7.2c0-1.2.9-2.2 2.1-2.2h4.1c.6 0 1.2.3 1.6.8l.9 1.1c.3.4.8.6 1.3.6h5.9C20.1 7.5 21 8.5 21 9.7v7.1c0 1.2-.9 2.2-2.1 2.2H5.1C3.9 19 3 18 3 16.8V7.2z"
+                fill="currentColor"
+              />
+            </svg>
+            <span id="folderName">常用应用</span>
+          </span>
+          <span class="sub" id="folderCount"></span>
+        </div>
+
+        <div class="search" id="searchBox">
+          <svg class="mag" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <path d="M15.4 15.4 20 20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <input id="search" type="text" placeholder="搜索…" spellcheck="false" autocomplete="off" />
+          <kbd id="kbd">Esc</kbd>
+        </div>
+
+        <div class="top-right">
+          <span class="clock" id="clock">22:14</span>
+          <span class="date" id="date"></span>
+        </div>
+      </header>
+
+      <main class="main">
+        <div class="grid" id="grid"></div>
+
+        <div class="empty" id="empty" hidden>
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M3 7.2c0-1.2.9-2.2 2.1-2.2h4.1c.6 0 1.2.3 1.6.8l.9 1.1c.3.4.8.6 1.3.6h5.9C20.1 7.5 21 8.5 21 9.7v7.1c0 1.2-.9 2.2-2.1 2.2H5.1C3.9 19 3 18 3 16.8V7.2z"
+                fill="currentColor"
+              />
+            </svg>
+          </div>
+          <div class="empty-title">这个文件夹还是空的</div>
+          <div class="empty-desc">把桌面上的快捷方式、应用或文件直接拖进来</div>
+        </div>
+
+        <div class="noresult" id="noresult" hidden>
+          <div class="noresult-title">没有匹配的应用</div>
+          <div class="noresult-desc">试试其它关键词，或把新项目拖进窗口</div>
+        </div>
+      </main>
+
+      <footer class="bottom">
+        <div class="dots" id="dots"></div>
+        <div class="tip">
+          <span class="key">拖入</span> 添加 · <span class="key">↑↓←→</span> 选择 ·
+          <span class="key">Enter</span> 打开 · <span class="key">Esc</span> 返回桌面
+        </div>
+      </footer>
+
+      <div class="dropmask" id="dropmask">
+        <div class="dropmask-card">
+          <div class="dm-title">松开以添加到「<span id="dropname"></span>」</div>
+          <div class="dm-desc">应用、快捷方式、文件都可以</div>
+        </div>
+      </div>
+    </div>
+    <script src="overview.js"></script>
+  </body>
+</html>

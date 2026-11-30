@@ -1,0 +1,16 @@
+/node_modules/
+/dist/
+/installer/
+/release/
+/runtime/
+/shots/
+*.log
+*.etl
+*.dmp
+*.tmp
+.env*
+appfolder.config.json*
+DevToolsActivePort
+.vscode/
+.idea/
+__pycache__/
