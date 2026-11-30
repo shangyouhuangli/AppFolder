@@ -458,3 +458,30 @@ body {
   opacity: 0.38;
   filter: grayscale(1) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
 }
+/* Organize feedback and folder presets */
+.folder:not(.editing) .grip { pointer-events: none; visibility: hidden; }
+.folder.always-title .badge { opacity: 1; }
+.folder .badge[hidden], .edit-tag[hidden] { display: none; }
+.folder .badge { border-color: color-mix(in srgb, var(--accent) 48%, transparent); }
+.folder.editing .glass { outline: 1px dashed var(--accent); }
+.folder.editing .cell[data-id] { cursor: grab; }
+.folder[data-opacity="light"] .glass { opacity: .68; }
+.folder[data-opacity="solid"] .glass { background: linear-gradient(145deg, #3e465cde, #151821ef); }
+.edit-tag { position: absolute; z-index: 6; bottom: 8px; left: 50%; transform: translateX(-50%); white-space: nowrap; pointer-events: none; color: white; background: #19233ded; border: 1px solid var(--accent); border-radius: 10px; padding: 3px 8px; font-size: 10px; }
+.cell.pinned::after { content: "◆"; position: absolute; top: 0; right: 1px; color: var(--accent); font-size: 9px; }
+.cell.insert-before { box-shadow: inset 3px 0 #a1c7ff; }
+.cell.insert-after { box-shadow: inset -3px 0 #a1c7ff; }
+.internal-drop .glass { outline: 1px solid var(--accent); }
+.folder.aligned .glass { outline: 2px solid #a7e8ff; }
+.cell img, .cell .letter { width: var(--cell); height: var(--cell); }
+/* Left-hold progress and edge-alignment guides */
+.align-guide { position: absolute; z-index: 7; pointer-events: none; background: #91eaff; box-shadow: 0 0 5px #5fdaff; }
+.align-guide.vertical { width: 1px; inset-block: 0; }
+.align-guide.horizontal { height: 1px; inset-inline: 0; }
+.align-guide[hidden], .hold-ring[hidden] { display: none; }
+.hold-ring { position: absolute; display: block; z-index: 30; width: 46px; height: 46px; transform: translate(-50%,-50%); overflow: visible; border-radius: 50%; background: #172339b8; filter: drop-shadow(0 1px 3px #000c); pointer-events: none; }
+.hold-ring[hidden] { display: none; }
+.hold-ring circle { fill: none; stroke-width: 3.2; }
+.hold-ring .track { stroke: #f1f7ff80; }
+.hold-ring .progress { stroke: #72e7ff; stroke-linecap: round; }
+.folder.drag-ready, .folder.dragging { cursor: grabbing; }

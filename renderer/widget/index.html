@@ -27,6 +27,13 @@
         <span class="count" id="count"></span>
       </div>
 
+      <div id="align-x" class="align-guide vertical" hidden></div>
+      <div id="align-y" class="align-guide horizontal" hidden></div>
+      <svg id="hold-ring" class="hold-ring" viewBox="0 0 40 40" aria-hidden="true" hidden>
+        <circle class="track" cx="20" cy="20" r="16"></circle>
+        <circle class="progress" cx="20" cy="20" r="16" transform="rotate(-90 20 20)"></circle>
+      </svg>
+      <div id="edit-tag" class="edit-tag" hidden>编辑布局 · 点击桌面完成</div>
       <div class="grid" id="grid"></div>
 
       <div class="empty" id="empty" hidden>
@@ -50,6 +57,7 @@
       <span class="grip" data-edge="sw"></span>
       <span class="grip" data-edge="w"></span>
     </div>
+    <script src="../organize.js"></script>
     <script src="widget.js"></script>
   </body>
 </html>

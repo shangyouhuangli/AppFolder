@@ -10,6 +10,15 @@ contextBridge.exposeInMainWorld('api', {
   close: () => ipcRenderer.send('overview:close'),
   openSettingsDir: () => ipcRenderer.send('overview:open-settings-dir'),
 
+  enterEdit: () => ipcRenderer.invoke('overview:enter-edit'),
+  onEditState: cb => ipcRenderer.on('overview:edit-state', (_e, value) => cb(value)),
+  toggleEdit: () => ipcRenderer.invoke('overview:toggle-edit'),
+  undo: () => ipcRenderer.invoke('overview:undo'),
+  removeSelection: (ids) => ipcRenderer.invoke('overview:remove-selection', ids),
+  beginItemDrag: (ids) => ipcRenderer.send('overview:drag-item', ids),
+  endItemDrag: () => ipcRenderer.send('overview:cancel-item-drag'),
+  dropItem: (options) => ipcRenderer.invoke('overview:drop-item', options),
+
   pathForFile: (file) => {
     try {
       return webUtils.getPathForFile(file);

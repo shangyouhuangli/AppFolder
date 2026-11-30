@@ -103,8 +103,14 @@ Section "Uninstall"
   nsExec::ExecToStack '"${PS}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\maintenance.ps1" -Action uninstall -Exe "$INSTDIR\${APP_EXE}"'
   Pop $0
   Pop $2
-  StrCmp $0 "0" removeFiles
+  StrCmp $0 "0" restoreIcons
   MessageBox MB_ICONSTOP "未能安全卸载。请先退出 AppFolder；如有旧计划任务，确认路径后停用并删除，再重试。$\r$\n$2"
+  SetErrorLevel 1
+  Abort
+restoreIcons:
+  ExecWait '"$INSTDIR\${APP_EXE}" --restore-desktop-icons' $0
+  StrCmp $0 "0" removeFiles
+  MessageBox MB_ICONSTOP "无法恢复 AppFolder 隐藏的桌面图标。请打开程序，在托盘关闭隐藏功能并确认图标恢复后再重试。"
   SetErrorLevel 1
   Abort
 removeFiles:

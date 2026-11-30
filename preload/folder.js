@@ -17,11 +17,20 @@ contextBridge.exposeInMainWorld('api', {
 
   dragStart: () => ipcRenderer.send('folder:drag-start'),
   dragMove: () => ipcRenderer.send('folder:drag-move'),
-  dragEnd: () => ipcRenderer.send('folder:drag-end'),
+  dragEnd: (commit) => ipcRenderer.send('folder:drag-end', commit),
 
   resizeStart: (edge) => ipcRenderer.send('folder:resize-start', edge),
   resizeMove: () => ipcRenderer.send('folder:resize-move'),
   resizeEnd: () => ipcRenderer.send('folder:resize-end'),
+
+  enterEdit: (grab) => ipcRenderer.invoke('folder:enter-edit', grab),
+  onEditState: cb => ipcRenderer.on('folder:edit-state', (_e, value) => cb(value)),
+  toggleEdit: () => ipcRenderer.invoke('folder:toggle-edit'),
+  undo: () => ipcRenderer.invoke('folder:undo'),
+  removeSelection: (ids) => ipcRenderer.invoke('folder:remove-selection', ids),
+  beginItemDrag: (ids) => ipcRenderer.send('folder:drag-item', ids),
+  endItemDrag: () => ipcRenderer.send('folder:cancel-item-drag'),
+  dropItem: (options) => ipcRenderer.invoke('folder:drop-item', options),
 
   pathForFile: (file) => {
     try {
@@ -31,6 +40,8 @@ contextBridge.exposeInMainWorld('api', {
     }
   },
 
+  onCollision: cb => ipcRenderer.on('folder:collision', () => cb()),
+  onAligned: cb => ipcRenderer.on('folder:aligned', (_e, value) => cb(value)),
   onUpdated: (cb) => ipcRenderer.on('folder:updated', (_e, payload) => cb(payload)),
   onBeginRename: (cb) => ipcRenderer.on('folder:begin-rename', () => cb()),
   onLayout: (cb) => ipcRenderer.on('folder:layout', () => cb())

@@ -39,6 +39,7 @@
         </div>
 
         <div class="top-right">
+          <button id="edit-layout" type="button">编辑布局</button>
           <span class="clock" id="clock">22:14</span>
           <span class="date" id="date"></span>
         </div>
@@ -67,6 +68,13 @@
       </main>
 
       <footer class="bottom">
+        <div id="selection-tools" class="selection-tools" hidden>
+          <span id="selection-count"></span>
+          <button id="selection-menu" type="button">批量操作 ▾</button>
+          <button id="selection-clear" type="button">清除</button>
+        </div>
+        <div id="selection-box" class="selection-box" hidden></div>
+        <div id="organize-notice" class="organize-notice" role="status" hidden></div>
         <div class="dots" id="dots"></div>
         <div class="tip">
           <span class="key">拖入</span> 添加 · <span class="key">↑↓←→</span> 选择 ·
@@ -81,6 +89,7 @@
         </div>
       </div>
     </div>
+    <script src="../organize.js"></script>
     <script src="overview.js"></script>
   </body>
 </html>

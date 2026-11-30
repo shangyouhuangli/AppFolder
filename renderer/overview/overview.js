@@ -37,6 +37,42 @@ const view = {
   closing: false
 };
 
+const selectedIds = new Set();
+let anchorId = null;
+let rubber = null;
+let rubberEnded = 0;
+let noticeTimer;
+const editButton = document.getElementById('edit-layout');
+const selectionBox = document.getElementById('selection-box');
+function notice(message) {
+  const el = document.getElementById('organize-notice');
+  el.textContent = message; el.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { el.hidden = true; }, 3000);
+}
+function paintMultiSelection() {
+  for (const el of els.grid.querySelectorAll('.app[data-id]')) {
+    el.classList.toggle('multi-selected', selectedIds.has(el.dataset.id));
+    el.setAttribute('aria-pressed', selectedIds.has(el.dataset.id));
+  }
+  document.getElementById('selection-count').textContent = `已选 ${selectedIds.size} 项`;
+  document.getElementById('selection-tools').hidden = !selectedIds.size;
+}
+function select(id, e) {
+  if (e.shiftKey && anchorId) {
+    const ids = view.filtered.map(i => i.id), a = ids.indexOf(anchorId), b = ids.indexOf(id);
+    if (a >= 0 && b >= 0) {
+      if (!e.ctrlKey) selectedIds.clear();
+      ids.slice(Math.min(a,b), Math.max(a,b)+1).forEach(x => selectedIds.add(x));
+    } else selectedIds.add(id);
+  } else {
+    if (selectedIds.has(id)) selectedIds.delete(id);
+    else selectedIds.add(id);
+    anchorId = id;
+  }
+  paintMultiSelection();
+}
+
 const WEEK = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
 
 /* --------------------------------------------------------------- 时钟/日期 */
@@ -109,6 +145,8 @@ function makeApp(item) {
   btn.className = 'app';
   btn.type = 'button';
   btn.dataset.id = item.id;
+  btn.draggable = !!state.folder.editing && !els.search.value.trim();
+  if (item.pinned) btn.classList.add('pinned');
   if (item.missing) btn.classList.add('missing');
 
   const ico = document.createElement('span');
@@ -168,6 +206,10 @@ function render() {
     ? `搜索 ${state.items.length} 个应用…`
     : '搜索…';
   els.dropname.textContent = state.folder.name;
+  editButton.textContent = state.folder.editing ? '完成编辑' : '编辑布局';
+  editButton.setAttribute('aria-pressed', !!state.folder.editing);
+  for (const id of selectedIds) if (!state.items.some(i => i.id === id)) selectedIds.delete(id);
+  paintMultiSelection();
 
   // 页码点
   els.dots.replaceChildren();
@@ -227,32 +269,56 @@ els.search.addEventListener('input', () => {
   render();
 });
 
-els.search.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    if (els.search.value) {
-      els.search.value = '';
-      view.selected = 0;
-      view.page = 0;
-      render();
-    } else {
-      close();
-    }
+const recentlyDragged = window.installItemDrag({ grid: els.grid, selector: '.app',
+  canDrag: () => state.folder.editing && !els.search.value.trim(),
+  getIds: id => selectedIds.has(id) ? [...selectedIds] : [id], api: app, notice });
+editButton.addEventListener('click', () => app.toggleEdit());
+document.getElementById('selection-clear').addEventListener('click', () => { selectedIds.clear(); paintMultiSelection(); });
+document.getElementById('selection-menu').addEventListener('click', () => app.itemMenu([...selectedIds]));
+els.grid.addEventListener('click', e => {
+  const btn = e.target.closest('.app');
+  if (!btn || recentlyDragged() || Date.now() - rubberEnded < 220) return;
+  if (e.ctrlKey || e.shiftKey || state.folder.editing || selectedIds.size) {
+    select(btn.dataset.id, e); return;
   }
+  launch(state.items.find(i => i.id === btn.dataset.id));
 });
-
-els.grid.addEventListener('click', (e) => {
-  const app = e.target.closest('.app');
-  if (!app) return;
-  const item = state.items.find((i) => i.id === app.dataset.id);
-  launch(item);
-});
-
-els.grid.addEventListener('contextmenu', (e) => {
+els.grid.addEventListener('contextmenu', e => {
   e.preventDefault();
-  const app = e.target.closest('.app');
-  if (app) app.itemMenu(app.dataset.id);
+  const btn = e.target.closest('.app');
+  if (btn) app.itemMenu(selectedIds.has(btn.dataset.id) ? [...selectedIds] : [btn.dataset.id]);
 });
+
+els.stage.addEventListener('pointerdown', e => {
+  if (e.button !== 0 || e.target.closest('.app, .top, .bottom, button, input, .dropmask')) return;
+  rubber = { x: e.clientX, y: e.clientY, active: false, add: e.ctrlKey || e.shiftKey, base: new Set(selectedIds), id: e.pointerId };
+});
+window.addEventListener('pointermove', e => {
+  const r = rubber;
+  if (!r || r.id !== e.pointerId) return;
+  if (!r.active && Math.hypot(e.clientX-r.x,e.clientY-r.y) < 5) return;
+  r.active = true;
+  const left=Math.min(e.clientX,r.x), right=Math.max(e.clientX,r.x);
+  const top=Math.min(e.clientY,r.y), bottom=Math.max(e.clientY,r.y);
+  selectionBox.hidden = false;
+  Object.assign(selectionBox.style, { left:left+'px', top:top+'px', width:(right-left)+'px', height:(bottom-top)+'px' });
+  selectedIds.clear();
+  if (r.add) for (const id of r.base) selectedIds.add(id);
+  for (const btn of els.grid.querySelectorAll('.app[data-id]')) {
+    const b=btn.getBoundingClientRect();
+    if (b.right > left && b.left < right && b.bottom > top && b.top < bottom) selectedIds.add(btn.dataset.id);
+  }
+  paintMultiSelection();
+});
+function endRubber(e) {
+  if (!rubber || e.pointerId !== rubber.id) return;
+  if (rubber.active) rubberEnded = Date.now();
+  rubber = null;
+  selectionBox.hidden = true;
+}
+window.addEventListener('pointerup', endRubber);
+window.addEventListener('pointercancel', endRubber);
+window.addEventListener('blur', () => { rubber = null; selectionBox.hidden = true; });
 
 els.dots.addEventListener('click', (e) => {
   const dot = e.target.closest('.dot');
@@ -263,7 +329,7 @@ els.dots.addEventListener('click', (e) => {
 });
 
 document.addEventListener('click', (e) => {
-  if (e.target.closest('.app, .search, .top, .bottom, .dropmask')) return;
+  if (recentlyDragged() || Date.now() - rubberEnded < 220 || e.target.closest('.app, .search, .top, .bottom, .dropmask')) return;
   close();
 });
 
@@ -275,9 +341,24 @@ window.addEventListener('contextmenu', (e) => {
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     e.preventDefault();
-    close();
+    if (rubber) { rubber=null; selectionBox.hidden=true; }
+    else if (state.folder.editing) app.toggleEdit();
+    else if (selectedIds.size) { selectedIds.clear(); paintMultiSelection(); }
+    else if (els.search.value) { els.search.value = ''; view.page = 0; view.selected = 0; render(); }
+    else close();
     return;
   }
+  const inSearch = document.activeElement === els.search;
+  if (e.ctrlKey && e.key.toLowerCase() === 'z' && !inSearch) {
+    e.preventDefault(); app.undo().then(ok => notice(ok ? '已撤销' : '没有可撤销的操作')); return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === 'a' && !inSearch) {
+    e.preventDefault(); view.filtered.forEach(i => selectedIds.add(i.id)); paintMultiSelection(); return;
+  }
+  if (e.key === 'Delete' && selectedIds.size && !inSearch) {
+    e.preventDefault(); app.removeSelection([...selectedIds]).then(ok => { if(ok) notice('已移出收纳夹 · Ctrl+Z 撤销'); }); return;
+  }
+  if (e.key === 'Enter' && (state.folder.editing || selectedIds.size)) return;
   if (e.key === 'Enter') {
     e.preventDefault();
     launchSelected();
@@ -377,5 +458,10 @@ app.onUpdated((payload) => {
   if (!payload || !payload.folder) return;
   state.folder = payload.folder;
   state.items = payload.items || [];
+  render();
+});
+
+app.onEditState(editing => {
+  state.folder.editing = editing;
   render();
 });

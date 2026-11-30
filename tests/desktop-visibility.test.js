@@ -1,0 +1,50 @@
+'use strict';
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {execFileSync} = require('node:child_process');
+const {Store} = require('../main/store');
+const {desktopVisibility} = require('../main/desktop-visibility');
+
+test('only owned desktop file attributes are restored; original hidden files and siblings are unchanged', {
+  skip: process.platform !== 'win32'
+}, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'appfolder-attributes-'));
+  t.after(() => fs.rmSync(root,{recursive:true,force:true}));
+  const desktop = path.join(root,'Desktop');
+  fs.mkdirSync(desktop);
+  const captured = path.join(desktop,'captured.lnk'), prehidden = path.join(desktop,'prehidden.txt');
+  const directory = path.join(desktop,'Captured folder');
+  fs.mkdirSync(directory);
+  fs.writeFileSync(path.join(directory,'inside.txt'),'unchanged');
+  const sibling = path.join(desktop,'other.txt'), outside = path.join(root,'outside.txt');
+  for(const file of [captured,prehidden,sibling,outside]) fs.writeFileSync(file,'fixture');
+  const attrib = (file, bit = 'H') => execFileSync('attrib.exe',[file],{encoding:'utf8'}).split(file)[0].includes(bit);
+  execFileSync('attrib.exe',['+h',prehidden]);
+  const store = new Store(path.join(root,'config.json'));
+  const folder = store.createFolder();
+  folder.items = [{id:'a',sourcePath:captured,path:'cached.lnk'},{id:'b',path:prehidden},{id:'c',path:outside},{id:'d',path:directory}];
+  const visibility = desktopVisibility(desktop,store);
+  assert.deepEqual(visibility.sync(),{failed:0});
+  assert.equal(attrib(captured),true);
+  assert.equal(attrib(captured,'S'),true);
+  assert.equal(attrib(prehidden),true);
+  assert.equal(attrib(sibling),false);
+  assert.equal(attrib(directory),true);
+  assert.equal(attrib(directory,'S'),true);
+  assert.equal(attrib(outside),false);
+  assert.equal(Object.keys(store.data.desktopHidden).length,2);
+  const reopened = new Store(store.file);
+  reopened.data.ui = {hideDesktopFiles:false};
+  assert.deepEqual(desktopVisibility(desktop,reopened).sync(),{failed:0});
+  reopened.flush();
+  assert.equal(attrib(captured),false);
+  assert.equal(attrib(captured,'S'),false);
+  assert.equal(attrib(directory),false);
+  assert.equal(attrib(directory,'S'),false);
+  assert.equal(fs.readFileSync(path.join(directory,'inside.txt'),'utf8'),'unchanged');
+  assert.equal(attrib(prehidden),true);
+  assert.equal(Object.keys(reopened.data.desktopHidden).length,0);
+});

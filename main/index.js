@@ -27,7 +27,10 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 
-const { Store } = require('./store');
+const { slide, alignment } = require('./drag-layout');
+const { overlaps, contains, place } = require('./layout');
+const { transfer } = require('./organize');
+const { Store, uid } = require('./store');
 const { IconCache } = require('./icons');
 const { makeItemFactory } = require('./items');
 const { resolveShortcuts, findShortcutByName, buildShortcutIndex } = require('./shortcuts');
@@ -66,7 +69,6 @@ process.on('unhandledRejection', (err) => boot('unhandledRejection: ' + ((err &&
 const MIN_SIZE = 140;          // 玻璃面板最小/最大边长（不含投影留白）
 const MAX_SIZE = 900;
 const MARGIN = 14;             // 窗口四周的透明留白，用来画投影与高光晕
-const SNAP = 4;
 const DEFAULT_SIZE = 268;
 
 let store = null;
@@ -100,7 +102,6 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-const snap = (v) => Math.round(v / SNAP) * SNAP;
 
 /* ---------------------------------------------------------------- 配置装载 */
 
@@ -137,22 +138,105 @@ function nextFolderBounds(index) {
   };
 }
 
-function safeBounds(bounds) {
-  const fallback = nextFolderBounds(store.folders().length);
-  if (!bounds || typeof bounds.x !== 'number') return fallback;
-  const w = clamp(Math.round(bounds.width || DEFAULT_SIZE), MIN_SIZE, MAX_SIZE);
-  const h = clamp(Math.round(bounds.height || DEFAULT_SIZE), MIN_SIZE, MAX_SIZE);
-  const rect = { x: Math.round(bounds.x), y: Math.round(bounds.y), width: w, height: h };
-
-  const visible = screen.getAllDisplays().some((d) => {
-    const a = d.workArea;
-    const overlapX = Math.min(rect.x + rect.width, a.x + a.width) - Math.max(rect.x, a.x);
-    const overlapY = Math.min(rect.y + rect.height, a.y + a.height) - Math.max(rect.y, a.y);
-    return overlapX > 80 && overlapY > 60;
-  });
-  return visible ? rect : { ...fallback, width: w, height: h };
+const views = new Map();
+let editing = false;
+let stopDesktopClick;
+const styles = { compact: '紧凑', standard: '标准', large: '大图标' };
+const areas = () => screen.getAllDisplays().map(d => d.workArea);
+const toOuter = b => ({ x: b.x - MARGIN, y: b.y - MARGIN, width: b.width + MARGIN * 2, height: b.height + MARGIN * 2 });
+const toInner = b => ({ x: b.x + MARGIN, y: b.y + MARGIN, width: b.width - MARGIN * 2, height: b.height - MARGIN * 2 });
+const otherBounds = id => [...views].filter(([key]) => key !== id).map(([, b]) => b);
+function fitFolder(bounds, occupied, screens = areas()) {
+  const base = bounds || nextFolderBounds(0);
+  const raw = toOuter({ x: Math.round(Number(base.x) || 0), y: Math.round(Number(base.y) || 0),
+    width: clamp(Math.round(Number(base.width) || DEFAULT_SIZE), MIN_SIZE, MAX_SIZE),
+    height: clamp(Math.round(Number(base.height) || DEFAULT_SIZE), MIN_SIZE, MAX_SIZE) });
+  const inner = toInner(raw);
+  const find = r => place(r, screens.map(toInner), occupied.map(toInner), 0);
+  const fit = find(inner) || find({ ...inner, width: MIN_SIZE, height: MIN_SIZE });
+  return fit && toOuter(fit);
 }
-
+function panelFits(rect, id) {
+  return areas().some(a => contains(a, rect)) &&
+    !otherBounds(id).some(b => overlaps(toInner(rect), toInner(b)));
+}
+function setPanelBounds(id, win, rect) {
+  if (!panelFits(rect, id)) return false;
+  const prev = views.get(id);
+  if (prev && ['x','y','width','height'].every(key => prev[key] === rect[key])) return true;
+  views.set(id, rect);
+  win.setBounds(rect);
+  return true;
+}
+function pulseCollision(id, state, hits) {
+  const changed = [...hits].filter(key => !state.hits?.has(key));
+  state.hits = hits;
+  if (!changed.length) return;
+  for (const key of [id, ...changed]) folderWins.get(key)?.webContents.send('folder:collision');
+}
+function movePanel(win, state, commit = false) {
+  const id = folderIdFor(win), current = views.get(id);
+  if (!current) return;
+  const pos = screen.getCursorScreenPoint(), screens = areas();
+  const desired = { ...state.origin, x: state.origin.x + pos.x - state.cursor.x, y: state.origin.y + pos.y - state.cursor.y };
+  const clamped = place(desired, screens, [], 0);
+  if (!clamped) return;
+  const neighbors = [...views].filter(([key]) => key !== id).map(([key, rect]) => [key, toInner(rect)]);
+  const { rect, hits } = slide(toInner(current), toInner(clamped), neighbors);
+  const next = toOuter(rect);
+  const guides = alignment(rect, screens.map(toInner), neighbors.map(([, r]) => r));
+  const snapped = { ...next, x: next.x + (guides.x?.delta || 0), y: next.y + (guides.y?.delta || 0) };
+  const canSnap = panelFits(snapped, id);
+  setPanelBounds(id, win, commit && canSnap ? snapped : next);
+  pulseCollision(id, state, hits);
+  const guide = !commit && canSnap ? {
+    x: guides.x ? guides.x.at - next.x : null, y: guides.y ? guides.y.at - next.y : null
+  } : null;
+  const encoded = JSON.stringify(guide);
+  if (state.guide !== encoded) {
+    state.guide = encoded;
+    win.webContents.send('folder:aligned', guide);
+  }
+}
+function reconcileDisplays(prioritizeFirst = false) {
+  dragState.clear(); resizeState.clear();
+  views.clear();
+  const screens = areas();
+  // Keep the preferred layout in config; transient recovery must not overwrite it.
+  const deferred = [];
+  for (const f of store.folders()) {
+    const fit = fitFolder(f.bounds, [...views.values()], screens);
+    const win = folderWins.get(f.id);
+    if (!fit) {
+      if (win && !win.isDestroyed() && win.isVisible()) { parked.add(f.id); win.hide(); }
+      continue;
+    }
+    views.set(f.id, fit);
+    if (!win || win.isDestroyed()) {
+      if (!prioritizeFirst || !folderWins.size) createFolderWindow(f);
+      else deferred.push(f.id);
+    } else {
+      win.setBounds(fit);
+      if (parked.delete(f.id)) { win.showInactive(); schedulePinToDesktop(); }
+    }
+  }
+  if (deferred.length) {
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      setTimeout(() => {
+        for (const id of deferred) {
+          const folder = store.get(id);
+          if (folder && views.has(id) && !folderWins.has(id) && !app.isQuitting) createFolderWindow(folder);
+        }
+      }, 30);
+    };
+    folderWins.values().next().value?.once('ready-to-show', release);
+    setTimeout(release, 600);
+  }
+}
+const parked = new Set();
 /* ------------------------------------------------------------- 数据 -> 渲染 */
 
 function sortItems(items, mode) {
@@ -186,10 +270,11 @@ function folderPayload(folder) {
     launchCount: i.launchCount || 0,
     iconUrl: i.iconFile ? `appicon://${i.iconFile}` : null,
     // 快捷方式和它的真实目标都找不到 → 标灰
+    pinned: !!i.pinned,
     missing: !exists(i.path) && !exists(i.target)
   }));
   return {
-    folder: { id: folder.id, name: folder.name, sort: folder.sort, accent: folder.accent || null },
+    folder: { id: folder.id, name: folder.name, sort: folder.sort, accent: folder.accent || null, style: folder.style || 'standard', editing: editing, showTitle: folder.showTitle !== false, opacity: folder.opacity || 'standard' },
     items
   };
 }
@@ -251,7 +336,10 @@ function restrictWindow(win) {
 function createFolderWindow(folder) {
   if (folderWins.has(folder.id)) return folderWins.get(folder.id);
 
-  const bounds = safeBounds(folder.bounds);
+  const outer = views.get(folder.id) || fitFolder(folder.bounds, otherBounds(folder.id));
+  if (!outer) return null;
+  views.set(folder.id, outer);
+  const bounds = toInner(outer);
   const win = new BrowserWindow({
     x: bounds.x - MARGIN,
     y: bounds.y - MARGIN,
@@ -286,6 +374,7 @@ function createFolderWindow(folder) {
   });
 
   win.once('ready-to-show', () => {
+    if (!views.has(folder.id)) { parked.add(folder.id); return; }
     win.showInactive();
     schedulePinToDesktop();
     boot(`win ${folder.id} shown (+${Math.round(process.uptime() * 1000)}ms from process start)`);
@@ -305,12 +394,9 @@ function createFolderWindow(folder) {
 
   win.on('closed', () => {
     folderWins.delete(folder.id);
+    views.delete(folder.id);
     dragState.delete(win.id);
     resizeState.delete(win.id);
-  });
-
-  win.webContents.on('did-finish-load', () => {
-    win.webContents.send('folder:updated', folderPayload(folder));
   });
 
   if (process.env.APPFOLDER_DEV) {
@@ -324,17 +410,13 @@ function createFolderWindow(folder) {
   return win;
 }
 
+function folderIdFor(win) { return [...folderWins].find(([, candidate]) => candidate === win)?.[0]; }
+
 function persistBounds(folderId, win) {
   if (!win || win.isDestroyed()) return;
   const b = win.getBounds();
-  store.update(folderId, {
-    bounds: {
-      x: snap(b.x + MARGIN),
-      y: snap(b.y + MARGIN),
-      width: clamp(snap(b.width - MARGIN * 2), MIN_SIZE, MAX_SIZE),
-      height: clamp(snap(b.height - MARGIN * 2), MIN_SIZE, MAX_SIZE)
-    }
-  });
+  views.set(folderId, b);
+  store.update(folderId, { bounds: toInner(b) });
 }
 
 /* --------------------------------------------------------------- 概览窗口 */
@@ -439,12 +521,17 @@ async function openOverview(folderId) {
   }
 
   restrictWindow(win);
-  win.loadFile(path.join(__dirname, '..', 'renderer', 'overview', 'index.html'));
+  win.on('closed', () => {
+    if (overviewWin === win) overviewWin = null;
+    overviewFolderId = null;
+  });
+  const loaded = win.loadFile(path.join(__dirname, '..', 'renderer', 'overview', 'index.html'));
 
-  // 预取壁纸，供 renderer 做模糊半透明底
+  // Rendering and wallpaper lookup run independently; early load is never missed.
   const wallpaper = getWallpaper() || (await captureBackground(display));
 
-  win.webContents.once('did-finish-load', () => {
+  await loaded.catch(err => { if (!win.isDestroyed()) boot('overview load: ' + err.message); });
+  if (!win.isDestroyed() && store.get(folderId)) {
     win.webContents.send('overview:bootstrap', {
       ...folderPayload(store.get(folderId)),
       wallpaper,
@@ -453,12 +540,9 @@ async function openOverview(folderId) {
         : null,
       screen: { width, height }
     });
-  });
+  }
 
-  win.on('closed', () => {
-    if (overviewWin === win) overviewWin = null;
-    overviewFolderId = null;
-  });
+
 
   return win;
 }
@@ -516,77 +600,53 @@ async function addPaths(folderId, paths) {
   const folder = store.get(folderId);
   if (!folder) return { ok: false, added: 0 };
   const items = await buildItems(paths, folder.items);
+  if (store.get(folderId) !== folder) return { ok: false, added: 0 };
   if (items.length === 0) return { ok: true, added: 0 };
-  store.addItems(folderId, items);
+  const old = new Set(folder.items.map(i => String(i.sourcePath || i.path).toLowerCase()));
+  const fresh = items.filter(i => !old.has(String(i.sourcePath || i.path).toLowerCase()));
+  if (!fresh.length) return {ok:true,added:0};
+  rememberChanges([folder]);
+  store.addItems(folderId, fresh);
   broadcastFolders(folder);
-  return { ok: true, added: items.length };
+  queueDesktopSync();
+  return { ok: true, added: fresh.length };
 }
 
 /* -------------------------------------------------------------------- 菜单 */
 
-/** 找一个不压住已有文件夹的空位（多开时用） */
-function placeNewFolderBounds() {
-  const wa = screen.getPrimaryDisplay().workArea;
-  const size = DEFAULT_SIZE;
-  const gap = 26;
-  const cols = Math.max(1, Math.floor((wa.width - 80) / (size + gap)));
-  const rows = Math.max(1, Math.floor((wa.height - 160) / (size + gap)));
-  const taken = store
-    .folders()
-    .map((f) => f.bounds)
-    .filter(Boolean);
-
-  for (let i = 0; i < cols * rows; i++) {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const x = Math.round(wa.x + 48 + col * (size + gap));
-    const y = Math.round(wa.y + 88 + row * (size + gap));
-    const clash = taken.some(
-      (b) => Math.abs(b.x - x) < size * 0.7 && Math.abs(b.y - y) < size * 0.7
-    );
-    if (!clash) return { x, y, width: size, height: size };
+function createFolderAtFreeSpot(nearId) {
+  const near = views.get(nearId);
+  const hint = near ? { ...toInner(near), x: near.x + near.width + 8 + MARGIN, width: DEFAULT_SIZE, height: DEFAULT_SIZE } : nextFolderBounds(0);
+  const b = fitFolder(hint, [...views.values()]);
+  if (!b) {
+    void dialog.showMessageBox({ type: 'info', message: '屏幕上没有不重叠的空位', detail: '缩小或移除一个面板后再试。' });
+    return null;
   }
-  return nextFolderBounds(store.folders().length);
-}
-
-/** 新建一个文件夹（默认放到空位） */
-function createFolderAtFreeSpot() {
-  const created = store.createFolder({ name: '新文件夹', bounds: placeNewFolderBounds() });
+  const created = store.createFolder({ name: '新文件夹', bounds: toInner(b) });
+  views.set(created.id, b);
   createFolderWindow(created);
   rebuildTray();
   return created;
 }
-
-function createFolderNear(folderId) {
-  const folder = store.get(folderId);
-  const base = folder?.bounds ? safeBounds(folder.bounds) : nextFolderBounds(store.folders().length);
-  const offset = 28;
-  const bounds = safeBounds({
-    x: base.x + offset,
-    y: base.y + offset,
-    width: DEFAULT_SIZE,
-    height: DEFAULT_SIZE
-  });
-  const created = store.createFolder({ name: '新文件夹', bounds });
-  createFolderWindow(created);
-  rebuildTray();
-  return created;
-}
+function createFolderNear(id) { return createFolderAtFreeSpot(id); }
 
 function deleteFolder(folderId) {
   const folder = store.get(folderId);
   if (!folder) return;
   const win = folderWins.get(folderId);
   store.removeFolder(folderId);
+  views.delete(folderId);
+  parked.delete(folderId);
+  queueDesktopSync();
   if (win && !win.isDestroyed()) win.close();
   if (overviewFolderId === folderId && overviewWin && !overviewWin.isDestroyed()) overviewWin.close();
 }
 
 /* --------------------------------------------------------- 排列方式切换
-   固定布局 = manual（按加入顺序，位置不变）
+   自定义顺序 = manual（按加入顺序，位置不变）
    最近前置 = recent（按最近使用排序） */
 
-const SORT_LABELS = { manual: '固定布局', recent: '最近前置', name: '名称排序' };
+const SORT_LABELS = { manual: '自定义顺序', recent: '最近前置', name: '名称排序' };
 
 async function changeSort(folderId, mode) {
   const folder = store.get(folderId);
@@ -631,6 +691,15 @@ function showFolderMenu(folderId) {
 
   Menu.buildFromTemplate([
     { label: '打开概览', click: () => openOverview(folderId) },
+    { label: editing ? '完成编辑布局' : '编辑布局', click: () => toggleEditing(folderId) },
+    { label: '撤销上次整理', enabled: !!undoStack.length, click: undoOrganize },
+    { label: '面板样式', submenu: [
+      ...Object.entries(styles).map(([value, label]) => ({ label, type: 'radio', checked: (folder.style || 'standard') === value, click: () => { store.update(folderId, { style: value }); broadcastFolders(folder); } })),
+      { type: 'separator' },
+      { label: '显示标题', type: 'checkbox', checked: folder.showTitle !== false, click: (i) => { store.update(folderId, { showTitle: i.checked }); broadcastFolders(folder); } },
+      { label: '强调色', submenu: [['默认',null],['蓝色','#779bea'],['紫色','#bc8eed'],['绿色','#7bca9c']].map(([label, accent]) => ({ label, click: () => { store.update(folderId, { accent }); broadcastFolders(folder); } })) },
+      { label: '玻璃透明度', submenu: [['较透明','light'],['标准','standard'],['较不透明','solid']].map(([label, opacity]) => ({ label, type:'radio',checked:(folder.opacity || 'standard') === opacity, click: () => { store.update(folderId,{ opacity }); broadcastFolders(folder); } })) }
+    ] },
     { type: 'separator' },
     {
       label: '重命名',
@@ -640,7 +709,7 @@ function showFolderMenu(folderId) {
       label: '排列方式',
       submenu: [
         {
-          label: '固定布局（图标位置不变）',
+          label: '自定义顺序（编辑模式可拖动）',
           type: 'radio',
           checked: folder.sort === 'manual',
           click: () => changeSort(folderId, 'manual')
@@ -682,34 +751,163 @@ function setSize(folderId, size) {
   if (!win || win.isDestroyed()) return;
   const b = win.getBounds();
   const s = clamp(size, MIN_SIZE, MAX_SIZE);
-  win.setBounds({ x: b.x, y: b.y, width: s + MARGIN * 2, height: s + MARGIN * 2 });
-  persistBounds(folderId, win);
+  if (setPanelBounds(folderId, win, { x: b.x, y: b.y, width: s + MARGIN * 2, height: s + MARGIN * 2 })) persistBounds(folderId, win);
+  else void dialog.showMessageBox({type:'info',message:'空间不足，无法放大面板'});
 }
 
-function showItemMenu(folderId, itemId, from) {
-  const folder = store.get(folderId);
-  const item = folder?.items.find((i) => i.id === itemId);
-  if (!item) return;
-  const win = from === 'overview' ? overviewWin : folderWins.get(folderId);
-
-  Menu.buildFromTemplate([
-    { label: '打开', click: () => launchItem(store.get(folderId), itemId) },
-    { label: '在资源管理器中显示', click: () => shell.showItemInFolder(item.path) },
-    {
-      label: '复制路径',
-      click: () => {
-        const { clipboard } = require('electron');
-        clipboard.writeText(item.path);
-      }
-    },
-    { type: 'separator' },
-    {
-      label: '从文件夹移除',
-      click: () => {
-        store.removeItem(folderId, itemId);
-        broadcastFolders(store.get(folderId));
-      }
+const undoStack = [];
+const DND_TTL = 60000;
+let itemDrag = null;
+let desktopTimer;
+let desktopCtl;
+function queueDesktopSync() {
+  if (testProfile || app.isQuitting || !store || store.writeBlocked) return;
+  clearTimeout(desktopTimer);
+  desktopTimer = setTimeout(() => {
+    try {
+      desktopCtl ||= require('./desktop-visibility').desktopVisibility(app.getPath('desktop'), store);
+      const { failed } = desktopCtl.sync();
+      if (failed) boot('desktop visibility: failed to change ' + failed + ' files');
+    } catch (err) { boot('desktop visibility: ' + err.message); }
+  }, 450);
+}
+function setEditing(value) {
+  if (editing === value) return;
+  editing = value;
+  if (editing) {
+    try {
+      stopDesktopClick = require('./desktop-click').monitorDesktopClick(screen, point => {
+        if ([...folderWins.values()].some(win => {
+          if (win.isDestroyed() || !win.isVisible()) return false;
+          const b = toInner(win.getBounds());
+          return point.x >= b.x && point.x < b.x + b.width && point.y >= b.y && point.y < b.y + b.height;
+        })) return;
+        setEditing(false);
+      });
+    } catch (err) { boot('desktop click monitor: ' + err.message); }
+  } else {
+    stopDesktopClick?.();
+    stopDesktopClick = null;
+  }
+  for (const win of folderWins.values()) {
+    if (!win.isDestroyed()) win.webContents.send('folder:edit-state', editing);
+  }
+  if (overviewWin && !overviewWin.isDestroyed()) overviewWin.webContents.send('overview:edit-state', editing);
+}
+function toggleEditing() { setEditing(!editing); }
+function rememberChanges(before) {
+  undoStack.push(before.map(f => ({ id: f.id, items: [...f.items], sort: f.sort })));
+  if (undoStack.length > 20) undoStack.shift();
+}
+function undoOrganize() {
+  const entry = undoStack.pop();
+  if (!entry) return false;
+  for (const {id, items, sort} of entry) {
+    const f = store.get(id);
+    if (!f) continue;
+    f.items = items;
+    f.sort = sort;
+    broadcastFolders(f);
+  }
+  store.save(); queueDesktopSync();
+  return true;
+}
+function resultUpdate(...folders) {
+  store.save();
+  folders.forEach(broadcastFolders);
+  queueDesktopSync();
+}
+function performTransfer(sourceId, targetId, ids, options = {}) {
+  const source = store.get(sourceId), target = store.get(targetId);
+  if (!source || !target || !Array.isArray(ids)) return false;
+  const same = source === target;
+  const src = same ? sortItems(source.items, source.sort) : source.items;
+  const dest = same ? src : target.items;
+  const result = transfer(src, dest, ids, options, () => uid('i_'));
+  if (!result) return false;
+  rememberChanges(same ? [source] : [source, target]);
+  source.items = result.source;
+  target.items = result.target;
+  if (same || options.anchor) target.sort = 'manual';
+  resultUpdate(...(same ? [source] : [source, target]));
+  return true;
+}
+function itemIds(folder, ids) {
+  const wanted = new Set(Array.isArray(ids) ? ids : [ids]);
+  return folder.items.filter(i => wanted.has(i.id));
+}
+function removeItems(id, ids) {
+  const folder = store.get(id);
+  const selected = folder ? itemIds(folder, ids) : [];
+  if (!selected.length) return false;
+  const set = new Set(selected.map(i => i.id));
+  rememberChanges([folder]);
+  folder.items = folder.items.filter(i => !set.has(i.id));
+  resultUpdate(folder);
+  return true;
+}
+async function trashFiles(id, ids, win) {
+  const folder = store.get(id);
+  const selected = folder ? itemIds(folder, ids) : [];
+  if (!selected.length) return false;
+  // A shortcut's target is never deleted; use the original shortcut, not our cached copy.
+  const files = new Set(selected.map(i => i.sourcePath || i.path).filter(file => {
+    try { return path.isAbsolute(file) && fs.lstatSync(file).isFile(); } catch { return false; }
+  }));
+  if (!files.size) {
+    await dialog.showMessageBox({ message: '没有可移入回收站的文件', detail: '目录、失效条目和虚拟链接不会在此操作中删除。' });
+    return false;
+  }
+  const options = {
+    type: 'warning', title: '确认删除磁盘文件',
+    message: `将 ${files.size} 个实际文件移入 Windows 回收站？`,
+    detail: [...files].slice(0, 12).join('\n') + (files.size > 12 ? '\n…' : '') + '\n\n这不是仅移出 AppFolder；其他引用这些文件的程序也可能受影响。',
+    buttons: ['取消', '移入回收站'], cancelId: 0, defaultId: 0, noLink: true
+  };
+  const { response } = win && !win.isDestroyed() ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+  if (response !== 1) return false;
+  const done = new Set(), failed = [];
+  for (const file of files) {
+    try { await shell.trashItem(file); done.add(file.toLowerCase()); }
+    catch { failed.push(path.basename(file)); }
+  }
+  if (done.size) {
+    undoStack.length = 0; // Windows Recycle Bin owns undo for disk actions.
+    for (const f of store.folders()) {
+      f.items = f.items.filter(i => !done.has(String(i.sourcePath || i.path).toLowerCase()));
+      resultUpdate(f);
     }
+  }
+  if (failed.length) await dialog.showMessageBox({type:'warning',message:'部分文件未能移入回收站',detail:failed.join('\n')});
+  return done.size > 0;
+}
+function showItemMenu(folderId, ids, from) {
+  const folder = store.get(folderId);
+  const selected = folder ? itemIds(folder, ids) : [];
+  if (!selected.length) return;
+  const win = from === 'overview' ? overviewWin : folderWins.get(folderId);
+  const item = selected[0];
+  const selection = selected.map(i => i.id);
+  const targets = store.folders().filter(f => f.id !== folderId);
+  const targetMenu = copy => targets.map(f => ({ label: f.name, click: () => performTransfer(folderId, f.id, selection, { copy }) }));
+  Menu.buildFromTemplate([
+    ...(selected.length === 1 ? [
+      { label: '打开', click: () => launchItem(folder, item.id) },
+      { label: '在资源管理器中显示', click: () => shell.showItemInFolder(item.sourcePath || item.path) },
+      { label: '复制路径', click: () => require('electron').clipboard.writeText(item.sourcePath || item.path) }
+    ] : []),
+    { label: selected.every(i => i.pinned) ? '取消面板常驻' : '设为面板常驻', click: () => {
+      rememberChanges([folder]);
+      const pin = !selected.every(i => i.pinned), chosen = new Set(selection);
+      folder.items = folder.items.map(i => chosen.has(i.id) ? { ...i, pinned: pin } : i);
+      resultUpdate(folder);
+    } },
+    { label: '移动到…', enabled: !!targets.length, submenu: targetMenu(false) },
+    { label: '复制到…', enabled: !!targets.length, submenu: targetMenu(true) },
+    { type: 'separator' },
+    { label: '从 AppFolder 移除（保留磁盘文件）', click: () => removeItems(folderId, selection) },
+    { label: '删除磁盘文件（移入回收站）…', click: () => trashFiles(folderId, selection, win) },
+    { label: '撤销上次整理', enabled: !!undoStack.length, click: undoOrganize }
   ]).popup({ window: win || undefined });
 }
 
@@ -740,6 +938,8 @@ function rebuildTray() {
         checked: autoStartEnabled(),
         click: (item) => setAutoStart(item.checked)
       },
+      { label: '隐藏已收纳的桌面文件图标', type: 'checkbox', checked: store.data.ui?.hideDesktopFiles !== false,
+        click: item => { (store.data.ui ||= {}).hideDesktopFiles = item.checked; store.save(); queueDesktopSync(); rebuildTray(); } },
       { label: '打开配置目录', click: () => shell.openPath(app.getPath('userData')) },
       { label: '退出 AppFolder', click: () => { app.isQuitting = true; app.quit(); } }
     ])
@@ -749,6 +949,7 @@ function rebuildTray() {
 function toggleFolder(folderId) {
   const win = folderWins.get(folderId);
   if (win && !win.isDestroyed()) {
+    if (!views.has(folderId)) { reconcileDisplays(); if (!views.has(folderId)) return; }
     if (!win.isVisible()) {
       win.showInactive();
       pinAttempts.delete(win);
@@ -938,15 +1139,47 @@ function registerIpc() {
     return true;
   });
 
-  handle('folder:remove-item', (_e, folderId, itemId) => {
-    store.removeItem(folderId, itemId);
-    broadcastFolders(store.get(folderId));
-    return true;
-  });
+  handle('folder:remove-item', (_e, folderId, itemId) => removeItems(folderId, itemId));
+
+  for (const scope of ['folder', 'overview']) {
+    const senderId = e => scope === 'overview' ? overviewFolderId : folderIdFor(BrowserWindow.fromWebContents(e.sender));
+    handle(scope + ':toggle-edit', () => { toggleEditing(); return editing; });
+    handle(scope + ':enter-edit', (e, grab) => {
+      if (scope === 'folder' && grab === true) {
+        const win = BrowserWindow.fromWebContents(e.sender);
+        if (win && views.has(senderId(e))) {
+          dragState.set(win.id, { origin: win.getBounds(), cursor: screen.getCursorScreenPoint() });
+        }
+      }
+      setEditing(true);
+      return true;
+    });
+    handle(scope + ':undo', () => undoOrganize());
+    handle(scope + ':remove-selection', (e, ids) => removeItems(senderId(e), ids));
+    on(scope + ':drag-item', (e, ids) => {
+      const id = senderId(e), folder = store.get(id);
+      if (!folder || !editing) return;
+      const items = itemIds(folder, ids);
+      if (!items.length) return;
+      itemDrag = { id, ids: items.map(i => i.id), when: Date.now(), sender: e.sender.id };
+    });
+    on(scope + ':cancel-item-drag', e => {
+      const drag = itemDrag;
+      setTimeout(() => { if (itemDrag === drag && drag?.sender === e.sender.id) itemDrag = null; }, 500);
+    });
+    handle(scope + ':drop-item', (e, opts) => {
+      const drag = itemDrag; itemDrag = null;
+      const id = senderId(e);
+      if (!drag || Date.now() - drag.when > DND_TTL || !editing) return false;
+      return performTransfer(drag.id, id, drag.ids, {
+        copy: drag.id !== id && opts?.copy === true, anchor: typeof opts?.anchor === 'string' ? opts.anchor : null, after: opts?.after === true
+      });
+    });
+  }
 
   handle('folder:new', (_e, nearId) => {
     const created = nearId ? createFolderNear(nearId) : createFolderAtFreeSpot();
-    if (!folderWins.has(created.id)) createFolderWindow(created);
+    if (!created) return null;
     rebuildTray();
     return created.id;
   });
@@ -963,7 +1196,8 @@ function registerIpc() {
   // ---- 手动拖动窗口（renderer 负责判断“点击”还是“拖动”）
   on('folder:drag-start', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
-    if (!win) return;
+    const id = folderIdFor(win);
+    if (!id || !editing) return;
     dragState.set(win.id, { origin: win.getBounds(), cursor: screen.getCursorScreenPoint() });
     if (process.env.APPFOLDER_DEV) console.log('[drag-start] focused=', win.isFocused());
   });
@@ -972,23 +1206,24 @@ function registerIpc() {
     const win = BrowserWindow.fromWebContents(e.sender);
     const st = win && dragState.get(win.id);
     if (!st) return;
-    const p = screen.getCursorScreenPoint();
-    const dx = p.x - st.cursor.x;
-    const dy = p.y - st.cursor.y;
-    win.setBounds({ x: st.origin.x + dx, y: st.origin.y + dy, width: st.origin.width, height: st.origin.height });
+    movePanel(win, st);
   });
 
-  on('folder:drag-end', (e) => {
+  on('folder:drag-end', (e, commit) => {
     const win = BrowserWindow.fromWebContents(e.sender);
-    if (!win) return;
+    const st = win && dragState.get(win.id);
+    if (!st) return;
     dragState.delete(win.id);
-    const folderId = [...folderWins.entries()].find(([, w]) => w.id === win.id)?.[0];
-    if (folderId) persistBounds(folderId, win);
+    if (commit === true) movePanel(win, st, true);
+    win.webContents.send('folder:aligned', null);
+    const id = folderIdFor(win);
+    if (id) persistBounds(id, win);
   });
 
   on('folder:resize-start', (e, edge) => {
     const win = BrowserWindow.fromWebContents(e.sender);
-    if (!win) return;
+    const id = folderIdFor(win);
+    if (!id || !editing || !/^(n|s|e|w|ne|nw|se|sw)$/.test(edge)) return;
     resizeState.set(win.id, {
       edge: String(edge || 'se'),
       origin: win.getBounds(),
@@ -1021,18 +1256,17 @@ function registerIpc() {
       py = o.y + MARGIN + (o.height - MARGIN * 2 - ph);
     }
 
-    win.setBounds({
-      x: Math.round(px - MARGIN),
-      y: Math.round(py - MARGIN),
-      width: Math.round(pw + MARGIN * 2),
-      height: Math.round(ph + MARGIN * 2)
-    });
+    const id = folderIdFor(win);
+    const proposed = toOuter({ x: Math.round(px), y: Math.round(py), width: Math.round(pw), height: Math.round(ph) });
+    const hits = new Set([...views].filter(([key, r]) => key !== id && overlaps(toInner(r), toInner(proposed))).map(([key]) => key));
+    pulseCollision(id, st, hits);
+    setPanelBounds(id, win, proposed);
   });
 
   on('folder:resize-end', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     if (!win) return;
-    resizeState.delete(win.id);
+    if (!resizeState.delete(win.id)) return;
     const folderId = [...folderWins.entries()].find(([, w]) => w.id === win.id)?.[0];
     if (folderId) persistBounds(folderId, win);
     win.webContents.send('folder:layout');
@@ -1047,11 +1281,7 @@ function registerIpc() {
 
   handle('overview:add-paths', async (_e, paths) => addPaths(overviewFolderId, paths));
 
-  handle('overview:remove-item', (_e, itemId) => {
-    store.removeItem(overviewFolderId, itemId);
-    broadcastFolders(store.get(overviewFolderId));
-    return true;
-  });
+  handle('overview:remove-item', (_e, itemId) => removeItems(overviewFolderId, itemId));
 
   on('overview:item-menu', (_e, itemId) => showItemMenu(overviewFolderId, itemId, 'overview'));
 
@@ -1303,27 +1533,52 @@ if (testProfile && path.isAbsolute(testProfile)) {
   app.setPath('userData', testProfile);
 }
 const IS_AUTOSTART = process.argv.includes('--autostart');
+if (IS_AUTOSTART && !testProfile) {
+  try {
+    const os = require('node:os');
+    const previous = os.getPriority(0);
+    if (previous > os.constants.priority.PRIORITY_HIGH) {
+      os.setPriority(0, os.constants.priority.PRIORITY_HIGH);
+    }
+    setTimeout(() => {
+      try { os.setPriority(0, os.constants.priority.PRIORITY_NORMAL); } catch {}
+    }, 12000).unref();
+  } catch (err) { boot('startup priority: ' + err.message); }
+}
 boot(`autostart=${IS_AUTOSTART}`);
 
+const restoreOnly = !testProfile && process.argv.includes('--restore-desktop-icons');
 if (!app.requestSingleInstanceLock()) {
   boot('singleInstanceLock DENIED -> quit（可能已有实例在运行）');
-  app.quit();
+  if (restoreOnly) app.exit(3);
+  else app.quit();
 } else {
   boot('singleInstanceLock OK');
+  // Maintenance command runs without desktop windows and never registers a login entry.
+  if (restoreOnly) {
+    app.whenReady().then(() => {
+      const backing = new Store(path.join(app.getPath('userData'), 'appfolder.config.json'));
+      if (backing.writeBlocked) return app.exit(4);
+      const visibility = require('./desktop-visibility').desktopVisibility(app.getPath('desktop'), backing);
+      const {failed} = visibility.sync(true);
+      backing.flush();
+      app.exit(failed || backing.dirty ? 4 : 0);
+    }).catch(err => { boot('restore desktop icons: ' + err.message); app.exit(4); });
+  }
   // 已经开着一个时，再双击一次 AppFolder.exe = 多开一个文件夹
   app.on('second-instance', (_event, argv) => {
-    if (!store) return;
+    if (!store || restoreOnly) return;
     // 开机自启重复触发（例如 Run 项 + 手动启动）时不要再开一个新文件夹
-    if ((argv || []).includes('--autostart')) return;
+    if ((argv || []).some(arg => ['--autostart', '--restore-desktop-icons'].includes(arg))) return;
     const created = createFolderAtFreeSpot();
-    const win = folderWins.get(created.id);
+    const win = created && folderWins.get(created.id);
     if (win && !win.isDestroyed()) {
       win.moveTop();
       win.focus();
     }
   });
 
-  app.whenReady().then(() => {
+  if (!restoreOnly) app.whenReady().then(() => {
     boot('app ready');
     app.setAppUserModelId('com.appfolder.desktop');
 
@@ -1351,22 +1606,25 @@ if (!app.requestSingleInstanceLock()) {
       boot('store: restored from backup');
     }
     registerIpc();
-    // 维护性任务（扫描开始菜单 / 修复失效条目）延后到窗口显示之后，
-    // 避免开机时和首帧渲染抢磁盘和 PowerShell。
-    setTimeout(() => {
-      snapshotShortcutItems()
-        .catch((err) => boot('[snapshot] error: ' + err.message))
-        .then(() => repairBrokenItems())
-        .catch((err) => boot('[repair] error: ' + err.message));
-    }, 2500);
-
     boot('creating windows: ' + store.folders().length);
-    for (const folder of store.folders()) createFolderWindow(folder);
+    reconcileDisplays(IS_AUTOSTART);
+    let displayTimer;
+    for (const event of ['display-added', 'display-removed', 'display-metrics-changed']) {
+      screen.on(event, () => { clearTimeout(displayTimer); displayTimer = setTimeout(reconcileDisplays, 160); });
+    }
     boot('windows created');
     createTray();
-    // 系统查询在子进程里进行，不阻塞首帧；定时重试只处理尚未钉好的窗口。
-    void refreshAutoStart();
-
+    setTimeout(() => {
+      queueDesktopSync();
+      void refreshAutoStart();
+    }, IS_AUTOSTART ? 1800 : 300);
+    setTimeout(() => {
+      snapshotShortcutItems()
+        .catch(err => boot('[snapshot] ' + err.message))
+        .then(() => repairBrokenItems())
+        .catch(err => boot('[repair] ' + err.message))
+        .finally(queueDesktopSync);
+    }, IS_AUTOSTART ? 25000 : 3000);
     // 多开快捷键：任何时候按 Ctrl+Alt+N 再加一个文件夹
     try {
       globalShortcut.register('Control+Alt+N', () => {
@@ -1383,11 +1641,81 @@ if (!app.requestSingleInstanceLock()) {
           const win = folderWins.get(folder.id);
           const payload = await win.webContents.executeJavaScript('window.api.init(' + JSON.stringify(folder.id) + ')');
           if (!win.isVisible() || !pinnedWindows.has(win) || !payload || payload.folder?.id !== folder.id) throw new Error('widget not ready');
+          if (process.argv.includes('--test-organize')) {
+            const check = (value, label) => { if (!value) throw new Error(label); };
+            const [one, two] = store.folders();
+            const second = folderWins.get(two.id);
+            const js = (w, code) => w.webContents.executeJavaScript(code);
+            const pause = (ms = 35) => new Promise(resolve => setTimeout(resolve, ms));
+            const useDrag = async (from, dest, ids, opts) => {
+              await js(from, 'window.api.beginItemDrag(' + JSON.stringify(ids) + ')');
+              await pause();
+              return js(dest, 'window.api.dropItem(' + JSON.stringify(opts) + ')');
+            };
+            check(second && !overlaps(toInner(win.getBounds()), toInner(second.getBounds())), 'overlapping glass edges');
+            check(await js(win, "typeof window.installItemDrag === 'function'"), 'shared drag renderer unavailable');
+            await js(win, `document.querySelector('.folder').dispatchEvent(new PointerEvent(
+              'pointerdown', {button:0,buttons:1,bubbles:true,pointerId:9,clientX:55,clientY:55}
+            ))`);
+            check(await js(win, "!document.getElementById('hold-ring').hasAttribute('hidden')"), 'left-hold progress missing');
+            check(await js(win, `(() => {
+              const ring = document.getElementById('hold-ring'), b = ring.getBoundingClientRect();
+              return b.width >= 40 && getComputedStyle(ring).display !== 'none' &&
+                     Math.abs(b.x + b.width / 2 - 55) < 1 && Math.abs(b.y + b.height / 2 - 55) < 1;
+            })()`), 'progress ring is not rendered at the pointer');
+            const startOffset = await js(win, "Number(document.querySelector('#hold-ring .progress').getAttribute('stroke-dashoffset'))");
+            await pause(300);
+            const laterOffset = await js(win, "Number(document.querySelector('#hold-ring .progress').getAttribute('stroke-dashoffset'))");
+            check(laterOffset < startOffset - 5, 'hold arc did not advance');
+            await pause(750);
+            check(dragState.has(win.id), 'long press did not grab panel while button was held');
+            await js(win, `window.dispatchEvent(new PointerEvent('pointermove',
+              {button:-1, buttons:1, pointerId:9, screenX:24, screenY:24}))`);
+            check(await js(win, "document.querySelector('.folder').classList.contains('dragging')"), 'held press did not transition into drag');
+            await js(win, `window.dispatchEvent(new PointerEvent('pointerup',{button:0,pointerId:9}))`);
+            await pause();
+            check(!dragState.has(win.id), 'release did not end the grab');
+            check(stopDesktopClick && editing, 'global edit desktop monitor unavailable');
+            check(await js(second, "document.querySelector('.folder').classList.contains('editing')"), 'global edit did not reach second panel');
+            check(await js(win, "document.querySelector('.cell[data-id]').draggable"), 'edit mode did not unlock items');
+            check(await useDrag(win, win, ['i_b'], { anchor: 'i_a' }), 'reorder IPC');
+            check(one.items[0].id === 'i_b' && one.sort === 'manual', 'reorder not saved');
+            check(await useDrag(win, second, ['i_b'], { copy: true }), 'cross-folder copy');
+            check(one.items.length === 2 && two.items.length === 1 && two.items[0].id !== 'i_b', 'copy identity');
+            check(await js(second, 'window.api.undo()'), 'undo IPC');
+            check(!two.items.length, 'copy undo');
+            check(await useDrag(win, second, ['i_b'], {}), 'cross-folder move');
+            check(one.items.length === 1 && two.items[0].id === 'i_b', 'move did not preserve identity');
+            check(await js(win, 'window.api.undo()'), 'move undo IPC');
+
+            const ow = await openOverview(one.id);
+            await pause(350);
+            check(ow.isVisible(), 'overview did not open');
+            const selection = await js(ow, `(() => {
+              const apps = [...document.querySelectorAll('.app')];
+              const box = apps[0].getBoundingClientRect();
+              const down = {bubbles:true, pointerId:1, button:0, clientX:box.left-8,clientY:box.top-8};
+              document.getElementById('stage').dispatchEvent(new PointerEvent('pointerdown',down));
+              const end = apps.at(-1).getBoundingClientRect();
+              const move = {...down,clientX:end.right+8,clientY:end.bottom+8};
+              window.dispatchEvent(new PointerEvent('pointermove',move));
+              window.dispatchEvent(new PointerEvent('pointerup',move));
+              return document.querySelectorAll('.multi-selected').length;
+            })()`);
+            check(selection === 2, 'rubber-band selection did not select two items');
+            check(await js(ow, "window.api.removeSelection(['i_a','i_b'])") && !one.items.length, 'batch remove');
+            check(await js(ow, 'window.api.undo()') && one.items.length === 2, 'batch undo');
+            await js(second, 'window.api.toggleEdit()');
+            await pause();
+            check(!editing && !stopDesktopClick && await js(win, "!document.querySelector('.folder').classList.contains('editing')"), 'edit did not close everywhere');
+            if (!ow.isDestroyed()) ow.close();
+            boot('smoke: global editing, reorder, copy, move, undo, rectangle selection and batch remove passed');
+          }
           boot('smoke: visible, pinned, sandboxed preload IPC passed');
           app.isQuitting = true;
           app.quit();
         } catch (err) {
-          boot('smoke failed: ' + err.message);
+          boot('smoke failed: ' + (err.stack || err.message));
           app.exit(2);
         }
       }, 2500);
@@ -1411,6 +1739,7 @@ app.on('window-all-closed', (e) => {
 });
 
 app.on('before-quit', () => {
+  stopDesktopClick?.();
   if (store) store.flush();
 });
 

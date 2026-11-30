@@ -441,3 +441,15 @@ kbd {
 .app.missing .label {
   color: rgba(255, 255, 255, 0.42);
 }
+/* Layout editing, multi-selection and drag feedback */
+#edit-layout, .selection-tools button { background: #242e45; color: #f4f6ff; border: 1px solid #7689ad; border-radius: 9px; padding: 5px 9px; cursor: pointer; }
+#edit-layout[aria-pressed="true"] { background: #405f9e; }
+.selection-box, .organize-notice, .selection-tools { z-index: 25; }
+.selection-box { position: fixed; pointer-events: none; border: 1px solid #91caff; background: #60aaff38; }
+.selection-tools { position: absolute; top: -38px; left: 50%; transform: translateX(-50%); white-space: nowrap; padding: 5px 9px; border: 1px solid #586f9b; border-radius: 10px; background: #161d2df2; }
+.organize-notice { position: absolute; right: 16px; bottom: 58px; white-space: nowrap; padding: 8px 12px; border-radius: 10px; background: #1b2844; pointer-events: none; }
+.app.multi-selected { background: #355181; outline: 2px solid #95c4ff; }
+.app[draggable="true"] { cursor: grab; }
+.app.pinned::after { content: "◆"; position: absolute; top: 3px; right: 4px; color: #a1c7ff; font-size: 10px; }
+.app.insert-before { box-shadow: inset 3px 0 #a1c7ff; }
+.app.insert-after { box-shadow: inset -3px 0 #a1c7ff; }

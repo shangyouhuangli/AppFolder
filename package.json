@@ -1,7 +1,7 @@
 {
   "name": "appfolder",
   "productName": "AppFolder",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "桌面 App 文件夹 —— 可自由缩放、决定外露常用应用的桌面收纳夹，点击进入 Ubuntu 风格应用概览",
   "author": "AppFolder",
   "license": "MIT",
