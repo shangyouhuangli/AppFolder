@@ -51,7 +51,7 @@ function drawHold(started) {
 els.folder.addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
   consumeHoldClick = false;
-  if (renameMode || data.folder.editing || e.target.closest('.rename, .grip')) return;
+  if (renameMode || !data.folder.locked || data.folder.editing || e.target.closest('.rename, .grip')) return;
   finishLeftHold();
   const { clientX:x, clientY:y, pointerId:id, screenX, screenY } = e;
   const original = e.target.closest('.cell') || e.target;
@@ -151,15 +151,16 @@ function render() {
 
   [ICON, GAP] = sizes[data.folder.style] || sizes.standard;
   els.folder.classList.toggle('editing', !!data.folder.editing);
+  els.folder.classList.toggle('temporary-edit', !!data.folder.temporaryEdit);
   els.folder.dataset.opacity = data.folder.opacity || 'standard';
   els.folder.classList.toggle('always-title', data.folder.showTitle !== false);
   els.badge.hidden = data.folder.showTitle === false;
   els.folder.style.setProperty('--accent', data.folder.accent || '#9bb6fa');
-  document.getElementById('edit-tag').hidden = !data.folder.editing;
+  document.getElementById('edit-tag').hidden = !data.folder.temporaryEdit;
   const { cols, rows } = computeMetrics();
   const capacity = Math.max(1, cols * rows);
   const original = data.items || [];
-  const items = data.folder.editing ? original : [...original.filter(i => i.pinned), ...original.filter(i => !i.pinned)];
+  const items = data.folder.temporaryEdit ? original : [...original.filter(i => i.pinned), ...original.filter(i => !i.pinned)];
 
   els.grid.style.setProperty('--cols', cols);
   els.grid.style.setProperty('--cell', ICON + 'px');
@@ -290,7 +291,7 @@ els.grid.addEventListener('click', (e) => {
     return;
   }
   const id = cell.dataset.id;
-  if (!id || data.folder.editing || recentlyDragged()) return;
+  if (!id || data.folder.temporaryEdit || recentlyDragged()) return;
   cell.classList.add('pop');
   setTimeout(() => cell.classList.remove('pop'), 340);
   app.launch(folderId, id).then((r) => {
@@ -387,7 +388,7 @@ const recentlyDragged = window.installItemDrag({ grid: els.grid, selector: '.cel
   canDrag: () => data.folder.editing, getIds: id => [id], api: app });
 window.addEventListener('keydown', e => {
   if (renameMode || e.defaultPrevented) return;
-  if (e.key === 'Escape' && data.folder.editing) app.toggleEdit();
+  if (e.key === 'Escape' && data.folder.temporaryEdit) app.toggleEdit();
   if (e.ctrlKey && e.key.toLowerCase() === 'z') { e.preventDefault(); app.undo(); }
 });
 app.onUpdated((payload) => {
@@ -397,8 +398,8 @@ app.onUpdated((payload) => {
 });
 
 app.onBeginRename(beginRename);
-app.onEditState(editing => {
-  data.folder.editing = editing;
+app.onEditState(state => {
+  Object.assign(data.folder, state);
   render();
 });
 app.onAligned(guides => {

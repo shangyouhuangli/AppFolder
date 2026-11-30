@@ -463,7 +463,7 @@ body {
 .folder.always-title .badge { opacity: 1; }
 .folder .badge[hidden], .edit-tag[hidden] { display: none; }
 .folder .badge { border-color: color-mix(in srgb, var(--accent) 48%, transparent); }
-.folder.editing .glass { outline: 1px dashed var(--accent); }
+.folder.temporary-edit .glass { outline: 1px dashed var(--accent); }
 .folder.editing .cell[data-id] { cursor: grab; }
 .folder[data-opacity="light"] .glass { opacity: .68; }
 .folder[data-opacity="solid"] .glass { background: linear-gradient(145deg, #3e465cde, #151821ef); }

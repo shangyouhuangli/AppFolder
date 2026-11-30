@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('api', {
   undo: () => ipcRenderer.invoke('folder:undo'),
   removeSelection: (ids) => ipcRenderer.invoke('folder:remove-selection', ids),
   beginItemDrag: (ids) => ipcRenderer.send('folder:drag-item', ids),
-  endItemDrag: () => ipcRenderer.send('folder:cancel-item-drag'),
+  endItemDrag: dropEffect => ipcRenderer.send('folder:cancel-item-drag', dropEffect),
   dropItem: (options) => ipcRenderer.invoke('folder:drop-item', options),
 
   pathForFile: (file) => {

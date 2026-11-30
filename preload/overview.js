@@ -16,7 +16,7 @@ contextBridge.exposeInMainWorld('api', {
   undo: () => ipcRenderer.invoke('overview:undo'),
   removeSelection: (ids) => ipcRenderer.invoke('overview:remove-selection', ids),
   beginItemDrag: (ids) => ipcRenderer.send('overview:drag-item', ids),
-  endItemDrag: () => ipcRenderer.send('overview:cancel-item-drag'),
+  endItemDrag: dropEffect => ipcRenderer.send('overview:cancel-item-drag', dropEffect),
   dropItem: (options) => ipcRenderer.invoke('overview:drop-item', options),
 
   pathForFile: (file) => {

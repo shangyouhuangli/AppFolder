@@ -139,7 +139,9 @@ function nextFolderBounds(index) {
 }
 
 const views = new Map();
-let editing = false;
+let temporaryEdit = false;
+const layoutLocked = () => store?.data.ui?.layoutLocked === true;
+const canEdit = () => !layoutLocked() || temporaryEdit;
 let stopDesktopClick;
 const styles = { compact: '紧凑', standard: '标准', large: '大图标' };
 const areas = () => screen.getAllDisplays().map(d => d.workArea);
@@ -274,7 +276,7 @@ function folderPayload(folder) {
     missing: !exists(i.path) && !exists(i.target)
   }));
   return {
-    folder: { id: folder.id, name: folder.name, sort: folder.sort, accent: folder.accent || null, style: folder.style || 'standard', editing: editing, showTitle: folder.showTitle !== false, opacity: folder.opacity || 'standard' },
+    folder: { id: folder.id, name: folder.name, sort: folder.sort, accent: folder.accent || null, style: folder.style || 'standard', editing: canEdit(), locked: layoutLocked(), temporaryEdit, showTitle: folder.showTitle !== false, opacity: folder.opacity || 'standard' },
     items
   };
 }
@@ -608,6 +610,9 @@ async function addPaths(folderId, paths) {
   rememberChanges([folder]);
   store.addItems(folderId, fresh);
   broadcastFolders(folder);
+  for (const item of fresh) {
+    if (store.data.desktopReturned) delete store.data.desktopReturned[String(item.sourcePath || item.path).toLowerCase()];
+  }
   queueDesktopSync();
   return { ok: true, added: fresh.length };
 }
@@ -691,7 +696,8 @@ function showFolderMenu(folderId) {
 
   Menu.buildFromTemplate([
     { label: '打开概览', click: () => openOverview(folderId) },
-    { label: editing ? '完成编辑布局' : '编辑布局', click: () => toggleEditing(folderId) },
+    { label: '锁定布局', type: 'checkbox', checked: layoutLocked(), click: entry => setLayoutLocked(entry.checked) },
+    ...(layoutLocked() ? [{ label: temporaryEdit ? '结束临时编辑' : '临时编辑布局', click: toggleEditing }] : []),
     { label: '撤销上次整理', enabled: !!undoStack.length, click: undoOrganize },
     { label: '面板样式', submenu: [
       ...Object.entries(styles).map(([value, label]) => ({ label, type: 'radio', checked: (folder.style || 'standard') === value, click: () => { store.update(folderId, { style: value }); broadcastFolders(folder); } })),
@@ -758,6 +764,7 @@ function setSize(folderId, size) {
 const undoStack = [];
 const DND_TTL = 60000;
 let itemDrag = null;
+let desktopDropTarget;
 let desktopTimer;
 let desktopCtl;
 function queueDesktopSync() {
@@ -772,9 +779,10 @@ function queueDesktopSync() {
   }, 450);
 }
 function setEditing(value) {
-  if (editing === value) return;
-  editing = value;
-  if (editing) {
+  temporaryEdit = layoutLocked() && value;
+  stopDesktopClick?.();
+  stopDesktopClick = null;
+  if (temporaryEdit) {
     try {
       stopDesktopClick = require('./desktop-click').monitorDesktopClick(screen, point => {
         if ([...folderWins.values()].some(win => {
@@ -790,11 +798,54 @@ function setEditing(value) {
     stopDesktopClick = null;
   }
   for (const win of folderWins.values()) {
-    if (!win.isDestroyed()) win.webContents.send('folder:edit-state', editing);
+    if (!win.isDestroyed()) win.webContents.send('folder:edit-state', { editing: canEdit(), locked: layoutLocked(), temporaryEdit });
   }
-  if (overviewWin && !overviewWin.isDestroyed()) overviewWin.webContents.send('overview:edit-state', editing);
+  if (overviewWin && !overviewWin.isDestroyed()) overviewWin.webContents.send('overview:edit-state', { editing: canEdit(), locked: layoutLocked(), temporaryEdit });
 }
-function toggleEditing() { setEditing(!editing); }
+function toggleEditing() { if (layoutLocked()) setEditing(!temporaryEdit); }
+function setLayoutLocked(value) {
+  (store.data.ui ||= {}).layoutLocked = value === true;
+  store.save();
+  setEditing(false);
+}
+function onDesktop(point) {
+  if (!require('./desktop-click').desktopPointer(screen).isDesktop(point)) return false;
+  return ![...folderWins.values(), overviewWin].some(win => {
+    if (!win || win.isDestroyed() || !win.isVisible()) return false;
+    const b = win.getBounds();
+    return point.x >= b.x && point.x < b.x + b.width && point.y >= b.y && point.y < b.y + b.height;
+  });
+}
+function returnToDesktop(id, ids) {
+  const folder = store.get(id);
+  if (!folder || store.writeBlocked || testProfile) return false;
+  const desktop = app.getPath('desktop');
+  const { putOnDesktop } = require('./desktop-return');
+  desktopCtl ||= require('./desktop-visibility').desktopVisibility(desktop, store);
+  const returned = store.data.desktopReturned ||= {};
+  const done = new Set();
+  for (const item of itemIds(folder, ids)) {
+    try {
+      const file = putOnDesktop(item, desktop, (dest, opts) => shell.writeShortcutLink(dest, opts));
+      if (!file) continue;
+      const key = file.toLowerCase();
+      if (store.data.desktopHidden?.[key]) {
+        returned[key] = true;
+        store.save();
+        desktopCtl.sync();
+        if (store.data.desktopHidden[key]) { delete returned[key]; store.save(); continue; }
+      }
+      done.add(item.id);
+    } catch (err) { boot('return to desktop: ' + err.message); }
+  }
+  if (!done.size) return false;
+  // The shell change is not an undoable layout edit; avoid resurrecting moved-out icons.
+  undoStack.length = 0;
+  folder.items = folder.items.filter(item => !done.has(item.id));
+  resultUpdate(folder);
+  store.flush();
+  return true;
+}
 function rememberChanges(before) {
   undoStack.push(before.map(f => ({ id: f.id, items: [...f.items], sort: f.sort })));
   if (undoStack.length > 20) undoStack.shift();
@@ -902,6 +953,7 @@ function showItemMenu(folderId, ids, from) {
       folder.items = folder.items.map(i => chosen.has(i.id) ? { ...i, pinned: pin } : i);
       resultUpdate(folder);
     } },
+    { label: '返回桌面', enabled: canEdit(), click: () => returnToDesktop(folderId, selection) },
     { label: '移动到…', enabled: !!targets.length, submenu: targetMenu(false) },
     { label: '复制到…', enabled: !!targets.length, submenu: targetMenu(true) },
     { type: 'separator' },
@@ -1143,8 +1195,9 @@ function registerIpc() {
 
   for (const scope of ['folder', 'overview']) {
     const senderId = e => scope === 'overview' ? overviewFolderId : folderIdFor(BrowserWindow.fromWebContents(e.sender));
-    handle(scope + ':toggle-edit', () => { toggleEditing(); return editing; });
+    handle(scope + ':toggle-edit', () => { toggleEditing(); return canEdit(); });
     handle(scope + ':enter-edit', (e, grab) => {
+      if (!layoutLocked()) return true;
       if (scope === 'folder' && grab === true) {
         const win = BrowserWindow.fromWebContents(e.sender);
         if (win && views.has(senderId(e))) {
@@ -1158,19 +1211,46 @@ function registerIpc() {
     handle(scope + ':remove-selection', (e, ids) => removeItems(senderId(e), ids));
     on(scope + ':drag-item', (e, ids) => {
       const id = senderId(e), folder = store.get(id);
-      if (!folder || !editing) return;
+      if (!folder || !canEdit()) return;
       const items = itemIds(folder, ids);
       if (!items.length) return;
       itemDrag = { id, ids: items.map(i => i.id), when: Date.now(), sender: e.sender.id };
+      if (!testProfile) {
+        desktopDropTarget ||= require('./desktop-drop').createDesktopDropTarget({
+          BrowserWindow, ipcMain, screen, restrictWindow, isDesktop: onDesktop,
+          finish(drag) {
+            if (itemDrag !== drag || !canEdit() || Date.now() - drag.when > DND_TTL) return;
+            itemDrag = null;
+            returnToDesktop(drag.id, drag.ids);
+          }
+        });
+        desktopDropTarget.start(itemDrag);
+      }
     });
-    on(scope + ':cancel-item-drag', e => {
+    on(scope + ':cancel-item-drag', (e, result) => {
       const drag = itemDrag;
-      setTimeout(() => { if (itemDrag === drag && drag?.sender === e.sender.id) itemDrag = null; }, 500);
+      if (!drag || drag.sender !== e.sender.id) return;
+      let desktopDrop = false;
+      if (result === 'none' && canEdit() && Date.now() - drag.when <= DND_TTL) {
+        try {
+          desktopDropTarget?.stop();
+          const point = screen.getCursorScreenPoint();
+          desktopDrop = !require('./desktop-click').desktopPointer(screen).left() && onDesktop(point);
+        } catch (err) { boot('desktop drop: ' + err.message); }
+      }
+      // Give a concurrent AppFolder drop IPC priority over the source dragend.
+      setTimeout(() => {
+        if (itemDrag !== drag) return;
+        itemDrag = null;
+        desktopDropTarget?.stop();
+        if (desktopDrop && canEdit()) returnToDesktop(drag.id, drag.ids);
+      }, 140);
     });
     handle(scope + ':drop-item', (e, opts) => {
       const drag = itemDrag; itemDrag = null;
+      desktopDropTarget?.stop();
       const id = senderId(e);
-      if (!drag || Date.now() - drag.when > DND_TTL || !editing) return false;
+      if (!drag || Date.now() - drag.when > DND_TTL || !canEdit()) return false;
       return performTransfer(drag.id, id, drag.ids, {
         copy: drag.id !== id && opts?.copy === true, anchor: typeof opts?.anchor === 'string' ? opts.anchor : null, after: opts?.after === true
       });
@@ -1197,7 +1277,7 @@ function registerIpc() {
   on('folder:drag-start', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     const id = folderIdFor(win);
-    if (!id || !editing) return;
+    if (!id || !canEdit()) return;
     dragState.set(win.id, { origin: win.getBounds(), cursor: screen.getCursorScreenPoint() });
     if (process.env.APPFOLDER_DEV) console.log('[drag-start] focused=', win.isFocused());
   });
@@ -1223,7 +1303,7 @@ function registerIpc() {
   on('folder:resize-start', (e, edge) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     const id = folderIdFor(win);
-    if (!id || !editing || !/^(n|s|e|w|ne|nw|se|sw)$/.test(edge)) return;
+    if (!id || !canEdit() || !/^(n|s|e|w|ne|nw|se|sw)$/.test(edge)) return;
     resizeState.set(win.id, {
       edge: String(edge || 'se'),
       origin: win.getBounds(),
@@ -1654,6 +1734,10 @@ if (!app.requestSingleInstanceLock()) {
             };
             check(second && !overlaps(toInner(win.getBounds()), toInner(second.getBounds())), 'overlapping glass edges');
             check(await js(win, "typeof window.installItemDrag === 'function'"), 'shared drag renderer unavailable');
+            check(await js(win, "document.querySelector('.cell[data-id]').draggable"), 'new layouts should be editable by default');
+            setLayoutLocked(true);
+            await pause();
+            check(await js(win, "!document.querySelector('.cell[data-id]').draggable"), 'lock did not disable drag');
             await js(win, `document.querySelector('.folder').dispatchEvent(new PointerEvent(
               'pointerdown', {button:0,buttons:1,bubbles:true,pointerId:9,clientX:55,clientY:55}
             ))`);
@@ -1675,7 +1759,7 @@ if (!app.requestSingleInstanceLock()) {
             await js(win, `window.dispatchEvent(new PointerEvent('pointerup',{button:0,pointerId:9}))`);
             await pause();
             check(!dragState.has(win.id), 'release did not end the grab');
-            check(stopDesktopClick && editing, 'global edit desktop monitor unavailable');
+            check(stopDesktopClick && temporaryEdit, 'global edit desktop monitor unavailable');
             check(await js(second, "document.querySelector('.folder').classList.contains('editing')"), 'global edit did not reach second panel');
             check(await js(win, "document.querySelector('.cell[data-id]').draggable"), 'edit mode did not unlock items');
             check(await useDrag(win, win, ['i_b'], { anchor: 'i_a' }), 'reorder IPC');
@@ -1707,7 +1791,7 @@ if (!app.requestSingleInstanceLock()) {
             check(await js(ow, 'window.api.undo()') && one.items.length === 2, 'batch undo');
             await js(second, 'window.api.toggleEdit()');
             await pause();
-            check(!editing && !stopDesktopClick && await js(win, "!document.querySelector('.folder').classList.contains('editing')"), 'edit did not close everywhere');
+            check(!temporaryEdit && !stopDesktopClick && await js(win, "!document.querySelector('.folder').classList.contains('editing')"), 'edit did not close everywhere');
             if (!ow.isDestroyed()) ow.close();
             boot('smoke: global editing, reorder, copy, move, undo, rectangle selection and batch remove passed');
           }
@@ -1739,6 +1823,7 @@ app.on('window-all-closed', (e) => {
 });
 
 app.on('before-quit', () => {
+  desktopDropTarget?.stop();
   stopDesktopClick?.();
   if (store) store.flush();
 });

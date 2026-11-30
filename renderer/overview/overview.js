@@ -206,7 +206,8 @@ function render() {
     ? `搜索 ${state.items.length} 个应用…`
     : '搜索…';
   els.dropname.textContent = state.folder.name;
-  editButton.textContent = state.folder.editing ? '完成编辑' : '编辑布局';
+  editButton.hidden = !state.folder.locked;
+  editButton.textContent = state.folder.temporaryEdit ? '完成编辑' : '编辑布局';
   editButton.setAttribute('aria-pressed', !!state.folder.editing);
   for (const id of selectedIds) if (!state.items.some(i => i.id === id)) selectedIds.delete(id);
   paintMultiSelection();
@@ -278,7 +279,7 @@ document.getElementById('selection-menu').addEventListener('click', () => app.it
 els.grid.addEventListener('click', e => {
   const btn = e.target.closest('.app');
   if (!btn || recentlyDragged() || Date.now() - rubberEnded < 220) return;
-  if (e.ctrlKey || e.shiftKey || state.folder.editing || selectedIds.size) {
+  if (e.ctrlKey || e.shiftKey || state.folder.temporaryEdit || selectedIds.size) {
     select(btn.dataset.id, e); return;
   }
   launch(state.items.find(i => i.id === btn.dataset.id));
@@ -342,7 +343,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     e.preventDefault();
     if (rubber) { rubber=null; selectionBox.hidden=true; }
-    else if (state.folder.editing) app.toggleEdit();
+    else if (state.folder.temporaryEdit) app.toggleEdit();
     else if (selectedIds.size) { selectedIds.clear(); paintMultiSelection(); }
     else if (els.search.value) { els.search.value = ''; view.page = 0; view.selected = 0; render(); }
     else close();
@@ -358,7 +359,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Delete' && selectedIds.size && !inSearch) {
     e.preventDefault(); app.removeSelection([...selectedIds]).then(ok => { if(ok) notice('已移出收纳夹 · Ctrl+Z 撤销'); }); return;
   }
-  if (e.key === 'Enter' && (state.folder.editing || selectedIds.size)) return;
+  if (e.key === 'Enter' && (state.folder.temporaryEdit || selectedIds.size)) return;
   if (e.key === 'Enter') {
     e.preventDefault();
     launchSelected();
@@ -461,7 +462,7 @@ app.onUpdated((payload) => {
   render();
 });
 
-app.onEditState(editing => {
-  state.folder.editing = editing;
+app.onEditState(flags => {
+  Object.assign(state.folder, flags);
   render();
 });

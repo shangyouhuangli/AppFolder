@@ -43,7 +43,7 @@ function desktopVisibility(desktop, store) {
     if (!restoreOnly && store.data.ui?.hideDesktopFiles !== false) {
       for (const f of store.folders()) for (const i of f.items) {
         const file = i.sourcePath || i.path;
-        if (direct(file)) wanted.set(file.toLowerCase(), file);
+        if (direct(file) && !store.data.desktopReturned?.[file.toLowerCase()]) wanted.set(file.toLowerCase(), file);
       }
     }
     let failed = 0, changed = false;

@@ -23,10 +23,10 @@ window.installItemDrag = function ({ grid, selector, canDrag, getIds, api, notic
     api.beginItemDrag(getIds(cell.dataset.id));
     dragEnded = Date.now();
   });
-  window.addEventListener('dragend', () => {
+  window.addEventListener('dragend', e => {
     clear();
     dragEnded = Date.now();
-    api.endItemDrag();
+    api.endItemDrag(e.dataTransfer?.dropEffect);
   }, true);
   for (const name of ['dragenter', 'dragover']) window.addEventListener(name, e => {
     if (!internal(e)) return;
